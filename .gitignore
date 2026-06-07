@@ -1,7 +1,6 @@
 .browser-data/
 .env
 *.db
-config.yaml
 __pycache__/
 *.py[cod]
 .venv/

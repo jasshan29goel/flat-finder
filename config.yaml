@@ -1,0 +1,39 @@
+groups:
+  - https://www.facebook.com/groups/802455309887161
+  - https://www.facebook.com/groups/794541394068212
+  - https://www.facebook.com/groups/691659944341722
+  - https://www.facebook.com/groups/1101742399937747
+  - https://www.facebook.com/groups/435900669931862
+
+scrape:
+  scrolls: 12
+  delay_seconds: 2.5
+  max_days: 7
+
+match:
+  location_any:
+    - prestige high fields
+    - prestige highfields
+    - phf
+    - prestige high field
+    - jains carlton creek
+    - carlton creek
+    - lanco hills
+    - lanco
+    - smr vinay symphony
+    - vinay symphony
+    - hill ridge springs
+    - hillridge springs
+    - hill ridge
+    - hillridge
+  flatmate_any:
+    - female
+    - girls
+    - ladies
+    - women
+  city_any:
+    - hyderabad
+    - gachibowli
+    - nanakramguda
+  exclude_any:
+    - commercial
