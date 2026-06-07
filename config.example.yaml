@@ -1,0 +1,30 @@
+groups:
+  - https://www.facebook.com/groups/<your-group-id-1>
+  - https://www.facebook.com/groups/<your-group-id-2>
+
+scrape:
+  scrolls: 12
+  delay_seconds: 2.5
+  max_days: 14
+
+match:
+  location_any:
+    - prestige high fields
+    - prestige highfields
+    - phf
+    - prestige high field
+  flatmate_any:
+    - female flatmate
+    - female roommate
+    - girls flat
+    - ladies flat
+    - female only
+    - women only
+  city_any:
+    - hyderabad
+    - gachibowli
+    - nanakramguda
+  exclude_any:
+    - brokerage
+    - broker only
+    - commercial
