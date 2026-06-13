@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
-from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+from playwright.sync_api import (
+    BrowserContext,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+    sync_playwright,
+)
 
 from flat_finder.config import ScrapeConfig
 from flat_finder.db import Database, Post
@@ -22,25 +28,11 @@ LOGIN_CHECK_SELECTORS = [
     '[role="feed"]',
 ]
 
-SKIP_POST_PHRASES = [
-    "People you may know",
-    "Suggested for you",
-    "Groups you might like",
-]
-
-LISTING_HINT_RE = re.compile(
-    r"\b("
-    r"flat|flatmate|room|bhk|rent|rental|whatsapp|available|furnished|"
-    r"accommodation|sharing|bedroom|apartment|deposit|hyderabad|gachibowli"
-    r")\b",
-    re.I,
-)
-
-SHORT_COMMENT_RE = re.compile(
-    r"^(is it (still )?available|interested|pls?\.? dm|please dm|location\??|"
-    r"still available|bump|any update)\.?$",
-    re.I,
-)
+# Posts are read from Facebook's own GraphQL responses rather than the rendered
+# DOM. The feed arrives via these queries (initial load + scroll pagination);
+# we match on the query name Facebook puts in the x-fb-friendly-name header.
+GRAPHQL_URL_HINT = "/api/graphql"
+FEED_FRIENDLY_RE = re.compile(r"Feed|Stories|GroupDiscussionRoot", re.I)
 
 
 class LoginRequiredError(Exception):
@@ -98,6 +90,7 @@ def scrape_groups(
     browser_data_dir: Path,
     headless: bool = True,
     verbose: bool = False,
+    max_days: int = 1,
 ) -> ScrapeResult:
     browser_data_dir.mkdir(parents=True, exist_ok=True)
     result = ScrapeResult()
@@ -107,13 +100,11 @@ def scrape_groups(
         page.goto(LOGIN_URL, wait_until="domcontentloaded")
         time.sleep(2)
         if not _is_logged_in(page):
-            raise LoginRequiredError(
-                "Not logged in. Run: flat-finder login"
-            )
+            raise LoginRequiredError("Not logged in. Run: flat-finder login")
 
         for group_url in group_urls:
             group_result = _scrape_single_group(
-                page, group_url, scrape_config, db, verbose=verbose, headless=headless
+                page, group_url, scrape_config, db, max_days=max_days, verbose=verbose
             )
             result.new_count += group_result.new_count
             result.updated_count += group_result.updated_count
@@ -128,56 +119,102 @@ def _scrape_single_group(
     group_url: str,
     scrape_config: ScrapeConfig,
     db: Database,
+    max_days: int = 1,
     verbose: bool = False,
-    headless: bool = True,
 ) -> ScrapeResult:
     result = ScrapeResult()
     group_name = group_display_name(group_url)
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=max_days)).isoformat()
+    scraped_at = datetime.now(timezone.utc).isoformat()
     if verbose:
         log_step(f"Scraping group: {group_name}")
         log_info(f"URL: {group_url}")
+        log_info(f"Window: posts from the last {max_days} day(s)")
 
-    page.goto(group_url, wait_until="domcontentloaded", timeout=30000)
-    _prepare_group_feed(page, verbose=verbose)
+    # Capture the raw text of every feed GraphQL response as we scroll.
+    feed_bodies: List[str] = []
 
-    if "login" in page.url.lower() or "checkpoint" in page.url.lower():
-        raise LoginRequiredError("Session expired or Facebook checkpoint. Run: flat-finder login")
+    def on_response(response) -> None:
+        try:
+            if GRAPHQL_URL_HINT not in response.url:
+                return
+            if not FEED_FRIENDLY_RE.search(_friendly_name(response)):
+                return
+            try:
+                feed_bodies.append(response.text())
+            except Exception:
+                return
+        except Exception:
+            # Capturing must never interrupt scrolling.
+            pass
 
-    seen_ids: Set[str] = set()
-    posts: List[Post] = []
-    scraped_at = datetime.now(timezone.utc).isoformat()
+    posts: Dict[str, Post] = {}
+    parsed = 0
 
-    for i in range(scrape_config.scrolls):
-        _scroll_feed(page)
-        time.sleep(scrape_config.delay_seconds)
-        _expand_see_more_buttons(page)
-        is_last = i == scrape_config.scrolls - 1
-        batch = _extract_posts(
-            page,
-            group_url,
-            verbose=verbose and is_last,
-            scraped_at=scraped_at,
-        )
-        for post in batch:
-            if post.id not in seen_ids:
-                seen_ids.add(post.id)
-                posts.append(post)
-        if verbose:
-            feed_stats = _feed_stats(page)
-            log_info(
-                f"Scroll {i + 1}/{scrape_config.scrolls} — "
-                f"feed articles: {feed_stats[0]}, posts: {feed_stats[1]}, "
-                f"collected: {len(posts)}"
+    def drain_new_bodies() -> None:
+        nonlocal parsed
+        while parsed < len(feed_bodies):
+            body = feed_bodies[parsed]
+            parsed += 1
+            for obj in _parse_graphql_objects(body):
+                for node in _find_story_nodes(obj):
+                    post = _node_to_post(node, group_url, scraped_at)
+                    if post and post.id not in posts:
+                        posts[post.id] = post
+
+    page.on("response", on_response)
+    try:
+        page.goto(_chronological_url(group_url), wait_until="domcontentloaded", timeout=30000)
+        _prepare_group_feed(page, verbose=verbose)
+
+        if "login" in page.url.lower() or "checkpoint" in page.url.lower():
+            raise LoginRequiredError("Session expired or Facebook checkpoint. Run: flat-finder login")
+
+        # Days-based stopping: keep scrolling while new posts from inside the
+        # window keep appearing. Stop once they dry up (we've scrolled past the
+        # cutoff, or the feed stopped loading). scrolls acts only as a safety cap.
+        max_scrolls = max(scrape_config.scrolls, 40)
+        in_window = 0
+        stale = 0
+        for i in range(max_scrolls):
+            _scroll_feed(page)
+            page.wait_for_timeout(int(scrape_config.delay_seconds * 1000))
+            drain_new_bodies()
+
+            current_in_window = sum(
+                1 for p in posts.values() if p.posted_at and p.posted_at >= cutoff_iso
             )
+            stale = stale + 1 if current_in_window == in_window else 0
+            in_window = current_in_window
+
+            if verbose:
+                log_info(
+                    f"Scroll {i + 1}/{max_scrolls} — posts: {len(posts)}, "
+                    f"within last {max_days}d: {in_window} (idle scrolls: {stale})"
+                )
+            # Stop after 3 scrolls with no new in-window posts (and a small floor
+            # so we don't quit before the feed has had a chance to load).
+            if stale >= 3 and i >= 2:
+                break
+    finally:
+        page.remove_listener("response", on_response)
+
+    drain_new_bodies()  # catch any responses that arrived after the last scroll
 
     result.total_extracted = len(posts)
-
     if verbose:
-        log_info(f"Found {len(posts)} posts in feed")
-        if len(posts) == 0:
-            _log_zero_posts_diagnostics(page, headless=headless)
+        oldest = min((p.posted_at for p in posts.values() if p.posted_at), default=None)
+        log_info(
+            f"Extracted {len(posts)} posts from {len(feed_bodies)} feed responses; "
+            f"oldest post seen: {oldest or 'unknown'}"
+        )
+        if not posts:
+            log_warn(
+                "No posts parsed. Confirm you are a member of this group, that the "
+                "chronological feed loaded, and try a larger --days value."
+            )
 
-    for post in posts:
+    for post in posts.values():
         is_new = db.upsert_post(post)
         if is_new:
             result.new_count += 1
@@ -206,8 +243,6 @@ def _prepare_group_feed(page: Page, verbose: bool = False) -> None:
     if verbose:
         log_info(f"Page title: {page.title()}")
         log_info(f"Current URL: {page.url}")
-        total, posts = _feed_stats(page)
-        log_info(f"Initial feed scan: {total} articles, {posts} likely posts")
 
 
 def _scroll_feed(page: Page) -> None:
@@ -225,155 +260,6 @@ def _scroll_feed(page: Page) -> None:
     )
 
 
-def _collect_feed_articles(page: Page) -> List[Dict[str, Any]]:
-    """Extract post candidates in-browser from multiple feed structures."""
-    raw = page.evaluate(
-        """
-        () => {
-            const feed = document.querySelector('[role="feed"]');
-            if (!feed) return [];
-
-            const postLinkRe =
-                /\\/posts\\/|permalink|story_fbid|pfbid|multi_permalinks/;
-            const items = [];
-            const seen = new Set();
-
-            const collectFrom = (el, source) => {
-                const text = (el.innerText || '').trim();
-                if (!text || text.length < 15) return;
-
-                const links = [...el.querySelectorAll('a[href]')]
-                    .map((a) => a.href)
-                    .filter((href) => postLinkRe.test(href));
-                const blocks = [...el.querySelectorAll('div[dir="auto"]')]
-                    .map((d) => (d.innerText || '').trim())
-                    .filter((t) => t.length >= 8);
-
-                const key = (links[0] || blocks[0] || text).slice(0, 160);
-                if (seen.has(key)) return;
-                seen.add(key);
-
-                items.push({
-                    aria: (el.getAttribute('aria-label') || '').trim(),
-                    describedBy: (el.getAttribute('aria-describedby') || '').trim(),
-                    text,
-                    links,
-                    blocks,
-                    source,
-                });
-            };
-
-            // Each feed child is usually one post card (post + its comments).
-            for (const child of feed.children) {
-                collectFrom(child, 'feed-child');
-            }
-
-            // Individual article nodes (some are comments, some are posts).
-            for (const el of feed.querySelectorAll('[role="article"]')) {
-                const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
-                const text = (el.innerText || '').trim();
-                const hasDescribed = !!el.getAttribute('aria-describedby');
-                const hasPostLink = [...el.querySelectorAll('a[href]')].some((a) =>
-                    postLinkRe.test(a.href)
-                );
-
-                if (aria.startsWith('comment by') || aria.startsWith('reply by')) {
-                    if (!hasDescribed && !hasPostLink && text.length < 120) {
-                        continue;
-                    }
-                }
-                collectFrom(el, 'article');
-            }
-
-            return items;
-        }
-        """
-    )
-    return raw if isinstance(raw, list) else []
-
-
-def _is_comment_aria(aria_label: str) -> bool:
-    lower = aria_label.lower()
-    return lower.startswith("comment by") or lower.startswith("reply by")
-
-
-def _looks_like_listing(text: str) -> bool:
-    if _looks_like_short_comment(text):
-        return False
-    return bool(LISTING_HINT_RE.search(text)) or len(text) > 150
-
-
-def _looks_like_short_comment(content: str) -> bool:
-    lines = [line.strip() for line in content.split("\n") if line.strip()]
-    if not lines:
-        return False
-    for line in lines:
-        one_line = " ".join(line.split())
-        if len(one_line) <= 90 and SHORT_COMMENT_RE.match(one_line):
-            return True
-    joined = " ".join(lines)
-    if len(joined) <= 60 and SHORT_COMMENT_RE.match(joined):
-        return True
-    return False
-
-
-def _article_skip_reason(item: Dict[str, Any]) -> Optional[str]:
-    aria = item.get("aria") or ""
-    text = item.get("text") or ""
-    blocks = item.get("blocks") or []
-    links = item.get("links") or []
-    described = item.get("describedBy") or item.get("described_by") or ""
-    source = item.get("source") or ""
-
-    if any(phrase in text[:160] for phrase in SKIP_POST_PHRASES):
-        return "suggested content"
-
-    content = _clean_post_text(text, blocks)
-    if len(content) < 15:
-        return "no usable content after cleanup"
-
-    if described or links or source == "feed-child":
-        if _looks_like_short_comment(content) and not _looks_like_listing(content):
-            return "short reply on post"
-        return None
-
-    if _is_comment_aria(aria):
-        if _looks_like_listing(content) or len(content) >= 100:
-            return None
-        if _looks_like_short_comment(content) or len(content) < 80:
-            return "short comment"
-        return None
-
-    if not links and len(content) < 25:
-        return "likely composer or empty card"
-
-    return None
-
-
-def _feed_stats(page: Page) -> Tuple[int, int]:
-    articles = _collect_feed_articles(page)
-    posts = [a for a in articles if _article_skip_reason(a) is None]
-    return len(articles), len(posts)
-
-
-def _log_zero_posts_diagnostics(page: Page, headless: bool) -> None:
-    articles = _collect_feed_articles(page)
-    log_warn("No posts extracted. Diagnostics:")
-    log_info(f"  [role=article] in feed: {len(articles)}")
-    for i, item in enumerate(articles[:5]):
-        reason = _article_skip_reason(item) or "would parse"
-        preview = (item.get("text") or "")[:120]
-        aria = item.get("aria") or "(none)"
-        source = item.get("source") or "?"
-        log_info(
-            f"  article {i + 1}: skip={reason!r} source={source} "
-            f"aria={aria!r} preview={preview!r}"
-        )
-    if headless:
-        log_warn("  Try: flat-finder scrape --no-headless -v")
-    log_warn("  Also check: are you a member of this group? Is the group URL correct?")
-
-
 def _is_logged_in(page: Page) -> bool:
     for selector in LOGIN_CHECK_SELECTORS:
         if page.locator(selector).count() > 0:
@@ -386,168 +272,223 @@ def _is_logged_in(page: Page) -> bool:
     return "facebook.com" in url and page.locator("body").count() > 0
 
 
-def _expand_see_more_buttons(page: Page) -> None:
-    feed = page.query_selector('[role="feed"]')
-    root = feed if feed else page
-    for selector in [
-        'div[role="button"]:has-text("See more")',
-        'div[role="button"]:has-text("see more")',
-    ]:
-        buttons = root.query_selector_all(selector)
-        for i in range(min(len(buttons), 30)):
-            try:
-                buttons[i].click(timeout=500)
-            except Exception:
-                pass
+# --- GraphQL parsing -------------------------------------------------------
+
+def _friendly_name(response) -> str:
+    try:
+        name = response.request.headers.get("x-fb-friendly-name")
+        if name:
+            return name
+    except Exception:
+        pass
+    try:
+        post_data = response.request.post_data or ""
+        match = re.search(r"fb_api_req_friendly_name=([^&]+)", post_data)
+        if match:
+            return match.group(1)
+    except Exception:
+        pass
+    return ""
 
 
-def _extract_posts(
-    page: Page,
-    group_url: str,
-    verbose: bool = False,
-    scraped_at: Optional[str] = None,
-) -> List[Post]:
-    scraped_at = scraped_at or datetime.now(timezone.utc).isoformat()
-    articles = _collect_feed_articles(page)
-    if not articles:
-        if verbose:
-            log_warn("No [role=article] elements found in feed")
+def _parse_graphql_objects(text: str) -> List[Any]:
+    """Facebook streams feed responses as one main JSON object followed by
+    deferred chunks, concatenated (usually newline-delimited). Parse them all."""
+    text = text.strip()
+    if not text:
         return []
-
-    posts: List[Post] = []
-    seen_ids: Set[str] = set()
-
-    for i, item in enumerate(articles):
-        reason = _article_skip_reason(item)
-        if reason:
-            if verbose and i < 8:
-                preview = (item.get("text") or "")[:80]
-                aria = (item.get("aria") or "")[:50]
-                log_info(f"Skip article {i + 1}: {reason} — aria={aria!r} {preview!r}")
+    try:
+        return [json.loads(text)]
+    except Exception:
+        pass
+    objects: List[Any] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
             continue
+        try:
+            objects.append(json.loads(line))
+        except Exception:
+            pass
+    if objects:
+        return objects
+    decoder = json.JSONDecoder()
+    idx, length = 0, len(text)
+    while idx < length:
+        while idx < length and text[idx] in " \t\r\n":
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+            objects.append(obj)
+            idx = end
+        except Exception:
+            break
+    return objects
 
-        parsed = _parse_article_item(item, group_url, scraped_at)
-        if not parsed:
-            if verbose and i < 8:
-                log_info(f"Skip article {i + 1}: parse failed")
-            continue
-        if parsed.id in seen_ids:
-            continue
-        seen_ids.add(parsed.id)
-        posts.append(parsed)
 
-    return posts
+def _find_story_nodes(root: Any) -> List[Dict[str, Any]]:
+    """A post lives in any dict where comet_sections.content.story.wwwURL exists.
+    There is one such node per post, whether it arrives inline (edges[i].node)
+    or as a streamed chunk (data.node)."""
+    found: List[Dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            sections = node.get("comet_sections")
+            if isinstance(sections, dict):
+                content = sections.get("content")
+                if isinstance(content, dict):
+                    story = content.get("story")
+                    if isinstance(story, dict) and isinstance(story.get("wwwURL"), str):
+                        found.append(node)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(root)
+    return found
 
 
-def _parse_article_item(item: Dict[str, Any], group_url: str, scraped_at: str) -> Optional[Post]:
-    text = item.get("text") or ""
-    blocks = item.get("blocks") or []
-    content = _clean_post_text(text, blocks)
-    if len(content) < 15:
+def _node_text(story: Dict[str, Any]) -> str:
+    """Longest message text under the story (robust to the message /
+    message_container / match-renderer mirrors), falling back to attachment
+    titles for image-only listing posts."""
+    messages: List[str] = []
+
+    def collect_messages(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "message" and isinstance(value, dict):
+                    text = value.get("text")
+                    if isinstance(text, str) and text.strip():
+                        messages.append(text)
+                collect_messages(value)
+        elif isinstance(node, list):
+            for item in node:
+                collect_messages(item)
+
+    collect_messages(story)
+    if messages:
+        return max(messages, key=len).strip()
+
+    titles: List[str] = []
+
+    def collect_titles(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "title_with_entities" and isinstance(value, dict):
+                    text = value.get("text")
+                    if isinstance(text, str) and text.strip():
+                        titles.append(text)
+                collect_titles(value)
+        elif isinstance(node, list):
+            for item in node:
+                collect_titles(item)
+
+    collect_titles(story)
+    return max(titles, key=len).strip() if titles else ""
+
+
+def _node_creation_time(node: Any) -> Optional[int]:
+    """First creation_time found (a bare unix int in the feed; a {timestamp}
+    object elsewhere)."""
+    box: List[Optional[int]] = [None]
+
+    def walk(n: Any) -> None:
+        if box[0] is not None:
+            return
+        if isinstance(n, dict):
+            for key, value in n.items():
+                if key == "creation_time":
+                    if isinstance(value, int):
+                        box[0] = value
+                        return
+                    if isinstance(value, dict) and isinstance(value.get("timestamp"), int):
+                        box[0] = value["timestamp"]
+                        return
+                walk(value)
+                if box[0] is not None:
+                    return
+        elif isinstance(n, list):
+            for item in n:
+                walk(item)
+                if box[0] is not None:
+                    return
+
+    walk(node)
+    return box[0]
+
+
+def _clean_permalink(www_url: str) -> str:
+    return www_url.split("?")[0]
+
+
+def _post_id_from_url(url: str) -> Optional[str]:
+    match = re.search(r"/(?:permalink|posts)/(\d+)", url)
+    return match.group(1) if match else None
+
+
+def _group_url_from_permalink(permalink: str, fallback: str) -> str:
+    """Attribute a post to the group in its own permalink, not the scrape window.
+
+    Trailing pagination responses from the previous group can arrive after we
+    navigate to the next one, so the capturing window is not a reliable source
+    of group identity. The permalink is. Also normalizes vanity vs numeric
+    handles (e.g. /groups/flatandflatmateshyderabad vs /groups/794541394068212).
+    """
+    match = re.search(r"(https://www\.facebook\.com/groups/[^/?#]+)", permalink)
+    return match.group(1) if match else fallback
+
+
+def _node_to_post(
+    node: Dict[str, Any], group_url: str, scraped_at: str
+) -> Optional[Post]:
+    story = node.get("comet_sections", {}).get("content", {}).get("story", {})
+    www_url = story.get("wwwURL")
+    if not isinstance(www_url, str):
         return None
 
-    post_url = _pick_post_url(item.get("links") or [])
+    permalink = _clean_permalink(www_url)
+    text = _node_text(story)
+    if not text:
+        return None
 
-    # if not post_url:
-    #     print("\n=== NO POST URL ===")
-    #     print("Links:", item.get("links"))
-    #     print("Text:", content[:300])
-    #     print("HTML:")
-    #     print(item.get("html", "")[:5000])
+    post_id = (
+        _post_id_from_url(permalink)
+        or (story.get("post_id") if isinstance(story.get("post_id"), str) else None)
+        or (node.get("post_id") if isinstance(node.get("post_id"), str) else None)
+    )
+    if not post_id:
+        post_id = hashlib.sha256(permalink.encode()).hexdigest()[:16]
 
-    post_id = _make_post_id(post_url, content, group_url)
-    posted_label = _extract_time_label(text)
+    timestamp = _node_creation_time(node)
+    posted_at = (
+        datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None
+    )
 
     return Post(
-        id=post_id,
-        group_url=group_url,
-        text=content,
-        post_url=post_url,
+        id=f"post:{post_id}",
+        group_url=_group_url_from_permalink(permalink, group_url),
+        text=text,
+        post_url=permalink,
         scraped_at=scraped_at,
-        posted_label=posted_label,
+        posted_label=None,
+        posted_at=posted_at,
     )
 
 
-def _clean_post_text(raw: str, blocks: List[str]) -> str:
-    ui_tokens = {
-        "Like", "Comment", "Share", "Reply", "Send", "·", "See more", "See More",
-        "Write something...", "Create a public post...",
-    }
-    parts: List[str] = []
-
-    for block in blocks:
-        cleaned = re.sub(r"\s*…?\s*See more\s*$", "", block, flags=re.I).strip()
-        if len(cleaned) < 8 or cleaned in ui_tokens:
-            continue
-        if _looks_like_short_comment(cleaned) and not _looks_like_listing(cleaned):
-            continue
-        if cleaned not in parts:
-            parts.append(cleaned)
-
-    if parts:
-        listing_parts = [p for p in parts if _looks_like_listing(p)]
-        if listing_parts:
-            return max(listing_parts, key=len)
-        return max(parts, key=len)
-
-    lines = [line.strip() for line in raw.split("\n") if line.strip()]
-    filtered: List[str] = []
-    for line in lines:
-        if line in ui_tokens:
-            continue
-        if re.match(r"^[\d.,]+[kKmM]?$", line):
-            continue
-        if re.match(r"^\d+\s*(comments?|shares?|reactions?)$", line, re.I):
-            continue
-        if re.match(r"^\d+\s*(h|hr|hrs|m|min|d|day|w|week)", line, re.I):
-            continue
-        if len(line) >= 8:
-            filtered.append(line)
-
-    return "\n".join(filtered[:6])
-
-
-def _pick_post_url(links: List[str]) -> Optional[str]:
-    for href in links:
-        if any(token in href for token in ("/posts/", "/permalink/", "story_fbid", "pfbid", "multi_permalinks")):
-            return _normalize_facebook_url(href)
-    return None
-
-
-def _normalize_facebook_url(href: str) -> str:
-    if href.startswith("http"):
-        return href.split("?")[0]
-    return f"https://www.facebook.com{href.split('?')[0]}"
-
-
-def _make_post_id(post_url: Optional[str], text: str, group_url: str) -> str:
-    if post_url:
-        parsed = urlparse(post_url)
-        if "story_fbid" in post_url:
-            params = parse_qs(parsed.query)
-            story_fbid = params.get("story_fbid", [None])[0]
-            if story_fbid:
-                return f"story:{story_fbid}"
-        match = re.search(r"/posts/(\d+)", post_url)
-        if match:
-            return f"post:{match.group(1)}"
-        match = re.search(r"pfbid[a-zA-Z0-9]+", post_url)
-        if match:
-            return match.group(0)
-        return post_url
-    digest = hashlib.sha256(f"{group_url}:{text[:500]}".encode()).hexdigest()[:32]
-    return f"hash:{digest}"
-
-
-def _extract_time_label(text: str) -> Optional[str]:
-    lines = text.split("\n")
-    for line in lines[:8]:
-        line = line.strip()
-        if re.match(r"^\d+\s*(h|hr|hrs|hour|hours|m|min|mins|d|day|days|w|week|weeks)\b", line, re.I):
-            return line
-        if re.match(r"^(Just now|Yesterday)$", line, re.I):
-            return line
-    return None
+def _chronological_url(group_url: str) -> str:
+    """Force the group feed into chronological (newest-first) order so that
+    scrolling becomes a backward walk through time. Without this the feed is
+    engagement-ranked and 'scroll until older than N days' has no meaning."""
+    if "sorting_setting=" in group_url:
+        return group_url
+    separator = "&" if "?" in group_url else "?"
+    return f"{group_url}{separator}sorting_setting=CHRONOLOGICAL"
 
 
 def group_display_name(group_url: str) -> str:

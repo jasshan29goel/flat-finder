@@ -79,6 +79,10 @@ def scrape(
             help="Run browser headless (Facebook often blocks headless; default is visible)",
         ),
     ] = False,
+    days: Annotated[
+        int,
+        typer.Option("--days", help="Scrape posts from the last N days (chronological feed)"),
+    ] = 1,
     verbose: bool = typer.Option(
         False,
         "--verbose",
@@ -115,6 +119,7 @@ def scrape(
             browser_data_dir=browser_data,
             headless=headless,
             verbose=verbose,
+            max_days=days,
         )
         console.print(
             f"[green]Done.[/green] Extracted {result.total_extracted} posts — "

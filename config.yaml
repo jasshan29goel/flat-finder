@@ -11,21 +11,6 @@ scrape:
   max_days: 7
 
 match:
-  location_any:
-    - prestige high fields
-    - prestige highfields
-    - phf
-    - prestige high field
-    - jains carlton creek
-    - carlton creek
-    - lanco hills
-    - lanco
-    - smr vinay symphony
-    - vinay symphony
-    - hill ridge springs
-    - hillridge springs
-    - hill ridge
-    - hillridge
   flatmate_any:
     - female
     - girls
@@ -33,7 +18,5 @@ match:
     - women
   city_any:
     - hyderabad
-    - gachibowli
-    - nanakramguda
   exclude_any:
     - commercial

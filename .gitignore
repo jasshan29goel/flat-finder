@@ -6,3 +6,6 @@ __pycache__/
 .venv/
 dist/
 *.egg-info/
+captured/
+capture_feed.py
+inspect_feed.py

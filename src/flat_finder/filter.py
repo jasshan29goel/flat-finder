@@ -58,8 +58,8 @@ def evaluate_post(post: Post, match_config: MatchConfig) -> EvaluatedPost:
         return EvaluatedPost(post, None, f"excluded: '{excluded}'")
     if not location and not flatmate:
         return EvaluatedPost(post, None, "missing location and flatmate keywords")
-    if not location:
-        return EvaluatedPost(post, None, "missing location keyword")
+    # if not location:
+    #     return EvaluatedPost(post, None, "missing location keyword")
     if not flatmate:
         return EvaluatedPost(post, None, "missing flatmate keyword")
 
@@ -101,7 +101,7 @@ def filter_posts(posts: List[Post], match_config: MatchConfig) -> List[ScoredPos
         evaluated = evaluate_post(post, match_config)
         if evaluated.scored:
             results.append(evaluated.scored)
-    results.sort(key=lambda s: (s.score, s.post.scraped_at), reverse=True)
+    results.sort(key=lambda s: (s.score, s.post.posted_at or s.post.scraped_at), reverse=True)
     return results
 
 

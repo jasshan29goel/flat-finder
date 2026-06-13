@@ -15,6 +15,7 @@ class Post:
     post_url: Optional[str]
     scraped_at: str
     posted_label: Optional[str]
+    posted_at: Optional[str] = None  # ISO-8601 UTC time the post was created
 
 
 SCHEMA = """
@@ -24,10 +25,17 @@ CREATE TABLE IF NOT EXISTS posts (
     text TEXT NOT NULL,
     post_url TEXT,
     scraped_at TEXT NOT NULL,
-    posted_label TEXT
+    posted_label TEXT,
+    posted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_posts_scraped ON posts(scraped_at);
 """
+
+# Filter and sort posts by when they were actually written, falling back to
+# scrape time for rows that have no extracted creation time.
+_EFFECTIVE_TIME = "COALESCE(posted_at, scraped_at)"
+
+_SELECT_COLS = "id, group_url, text, post_url, scraped_at, posted_label, posted_at"
 
 
 class Database:
@@ -39,7 +47,25 @@ class Database:
 
     def _init_schema(self) -> None:
         self._conn.executescript(SCHEMA)
+        self._migrate()
+        # The posted_at index is created after migration so it also works on
+        # databases that predate the column.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_posted ON posts(posted_at)"
+        )
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        columns = [row[1] for row in self._conn.execute("PRAGMA table_info(posts)")]
+        if "posted_at" not in columns:
+            self._conn.execute("ALTER TABLE posts ADD COLUMN posted_at TEXT")
+            # Older rows stored the ISO creation time in posted_label; reuse it
+            # so existing data becomes correct without a re-scrape. The LIKE
+            # guard only copies values that actually look like a timestamp.
+            self._conn.execute(
+                "UPDATE posts SET posted_at = posted_label "
+                "WHERE posted_at IS NULL AND posted_label LIKE '____-__-__T%'"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -50,14 +76,15 @@ class Database:
         exists = cur.fetchone() is not None
         self._conn.execute(
             """
-            INSERT INTO posts (id, group_url, text, post_url, scraped_at, posted_label)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO posts (id, group_url, text, post_url, scraped_at, posted_label, posted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 group_url = excluded.group_url,
                 text = excluded.text,
                 post_url = excluded.post_url,
                 scraped_at = excluded.scraped_at,
-                posted_label = excluded.posted_label
+                posted_label = excluded.posted_label,
+                posted_at = excluded.posted_at
             """,
             (
                 post.id,
@@ -66,6 +93,7 @@ class Database:
                 post.post_url,
                 post.scraped_at,
                 post.posted_label,
+                post.posted_at,
             ),
         )
         self._conn.commit()
@@ -75,11 +103,11 @@ class Database:
         cutoff = datetime.now(timezone.utc) - timedelta(days=max_days)
         cutoff_iso = cutoff.isoformat()
         rows = self._conn.execute(
-            """
-            SELECT id, group_url, text, post_url, scraped_at, posted_label
+            f"""
+            SELECT {_SELECT_COLS}
             FROM posts
-            WHERE scraped_at >= ?
-            ORDER BY scraped_at DESC
+            WHERE {_EFFECTIVE_TIME} >= ?
+            ORDER BY {_EFFECTIVE_TIME} DESC
             """,
             (cutoff_iso,),
         ).fetchall()
@@ -87,10 +115,10 @@ class Database:
 
     def list_all_posts(self) -> List[Post]:
         rows = self._conn.execute(
-            """
-            SELECT id, group_url, text, post_url, scraped_at, posted_label
+            f"""
+            SELECT {_SELECT_COLS}
             FROM posts
-            ORDER BY scraped_at DESC
+            ORDER BY {_EFFECTIVE_TIME} DESC
             """
         ).fetchall()
         return [_row_to_post(row) for row in rows]
@@ -108,4 +136,5 @@ def _row_to_post(row: sqlite3.Row) -> Post:
         post_url=row["post_url"],
         scraped_at=row["scraped_at"],
         posted_label=row["posted_label"],
+        posted_at=row["posted_at"],
     )
